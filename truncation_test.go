@@ -425,8 +425,8 @@ func invalidClusterDirImage(t *testing.T, deleted bool) *testImage {
 }
 
 // walkStoppingOnReadError walks with StopOnReadError and OnSkip and returns
-// the walk's error and the skips reported.
-func walkStoppingOnReadError(v *Volume, opts WalkOptions) (error, []skipRecord) {
+// the skips reported and the walk's error.
+func walkStoppingOnReadError(v *Volume, opts WalkOptions) ([]skipRecord, error) {
 	var skips []skipRecord
 	opts.StopOnReadError = true
 	opts.OnSkip = func(p string, e DirEntry, reason SkipReason, err error) error {
@@ -434,7 +434,7 @@ func walkStoppingOnReadError(v *Volume, opts WalkOptions) (error, []skipRecord) 
 		return nil
 	}
 	err := v.WalkWithOptions(context.Background(), opts, func(string, uint32, DirEntry) error { return nil })
-	return err, skips
+	return skips, err
 }
 
 // abbreviate shortens a string for a failure message, keeping both ends, so
@@ -468,7 +468,7 @@ func TestWalkStopOnReadErrorFailsOnInvalidFirstCluster(t *testing.T) {
 		v := invalidClusterDirImage(t, false).volume()
 		defer v.Close()
 
-		err, skips := walkStoppingOnReadError(v, WalkOptions{})
+		skips, err := walkStoppingOnReadError(v, WalkOptions{})
 		requireWalkPathError(t, err, "/FARDIR")
 		if len(skips) != 0 {
 			t.Fatalf("OnSkip ran for %v; an aborted walk skipped nothing", skipPaths(skips))
@@ -480,7 +480,7 @@ func TestWalkStopOnReadErrorFailsOnInvalidFirstCluster(t *testing.T) {
 		v := invalidClusterDirImage(t, true).volume()
 		defer v.Close()
 
-		err, skips := walkStoppingOnReadError(v, WalkOptions{IncludeDeleted: true})
+		skips, err := walkStoppingOnReadError(v, WalkOptions{IncludeDeleted: true})
 		if err != nil {
 			t.Fatalf("a deleted directory failed the walk: %v", err)
 		}
@@ -528,14 +528,14 @@ func TestWalkStopOnReadErrorFailsAtImplicitDepthCap(t *testing.T) {
 	atCap := deepTreePath(maxWalkDepth)
 
 	for _, maxDepth := range []int{0, maxWalkDepth + 1} {
-		err, skips := walkStoppingOnReadError(v, WalkOptions{MaxDepth: maxDepth})
+		skips, err := walkStoppingOnReadError(v, WalkOptions{MaxDepth: maxDepth})
 		requireWalkPathError(t, err, atCap)
 		if len(skips) != 0 {
 			t.Fatalf("MaxDepth %d: OnSkip ran %d times; an aborted walk skipped nothing", maxDepth, len(skips))
 		}
 	}
 
-	err, skips := walkStoppingOnReadError(v, WalkOptions{MaxDepth: maxWalkDepth})
+	skips, err := walkStoppingOnReadError(v, WalkOptions{MaxDepth: maxWalkDepth})
 	if err != nil {
 		t.Fatalf("a MaxDepth the caller set failed the walk: %v", err)
 	}
