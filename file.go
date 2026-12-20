@@ -292,6 +292,20 @@ type ReadDirOptions struct {
 // records and returns a *StrictError for the first violation instead of a
 // listing; see the package documentation's Strict mode section.
 func (f *File) ReadDirWithOptions(opts ReadDirOptions) ([]DirEntry, error) {
+	entries, err := f.readDir(opts)
+	var truncated *TruncatedListingError
+	if errors.As(err, &truncated) {
+		// A listing has always returned what it could read of a directory cut
+		// short. The walks are what report the cut; see SkipTruncatedListing.
+		return entries, nil
+	}
+	return entries, err
+}
+
+// readDir is ReadDirWithOptions, except that a directory whose data stops
+// before the directory does is returned as the entries read before the cut
+// together with a *TruncatedListingError.
+func (f *File) readDir(opts ReadDirOptions) ([]DirEntry, error) {
 	if f.volume.IsClosed() {
 		return nil, ErrVolumeClosed
 	}
@@ -306,12 +320,12 @@ func (f *File) ReadDirWithOptions(opts ReadDirOptions) ([]DirEntry, error) {
 
 	var data []byte
 	var ranges []Range
-	var err error
+	var cut, err error
 	if f.isRoot {
-		data, err = f.volume.readRootDirectoryData(strict)
+		data, cut, err = f.volume.readRootDirectoryData(strict)
 		ranges, _ = f.volume.RootDirectoryFragments()
 	} else {
-		data, err = f.volume.readClusterChain(f.firstCluster, -1, strict)
+		data, cut, err = f.volume.readDirectoryChain(f.firstCluster, strict)
 		ranges, _ = f.volume.ClusterChainFragments(f.firstCluster, 0)
 	}
 	if err != nil {
@@ -372,7 +386,30 @@ func (f *File) ReadDirWithOptions(opts ReadDirOptions) ([]DirEntry, error) {
 		}
 		entries = live
 	}
+	if cut != nil && !holdsEndMarker(data) {
+		return entries, &TruncatedListingError{
+			Path:       f.path,
+			DirCluster: dirCluster,
+			BytesRead:  int64(len(data)),
+			Err:        cut,
+		}
+	}
 	return entries, nil
+}
+
+// endOfDirectory is the first byte of the record that ends a directory.
+const endOfDirectory = 0x00
+
+// holdsEndMarker reports whether data holds the record that ends a directory.
+// No live record can follow it, so a listing that read it lost nothing live to
+// whatever cut the data short afterwards.
+func holdsEndMarker(data []byte) bool {
+	for offset := 0; offset+DirEntrySize <= len(data); offset += DirEntrySize {
+		if data[offset] == endOfDirectory {
+			return true
+		}
+	}
+	return false
 }
 
 // identityCluster is the cluster number that identifies this directory for the

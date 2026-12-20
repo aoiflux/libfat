@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"testing"
 )
@@ -339,11 +340,27 @@ func FuzzWalk(f *testing.F) {
 						t.Fatalf("%s: %s reported with an error %v; no read was attempted",
 							path, reason, err)
 					}
+				case SkipTruncatedListing:
+					var tle *TruncatedListingError
+					if !errors.As(err, &tle) || tle.Path != path {
+						t.Fatalf("%s: %s reported with %v, want its *TruncatedListingError", path, reason, err)
+					}
+					if tle.BytesRead%DirEntrySize != 0 {
+						t.Fatalf("%s: %d bytes read is not a whole number of records", path, tle.BytesRead)
+					}
 				default:
 					t.Fatalf("%s: unknown skip reason %q", path, reason)
 				}
 				if path == "" || path[0] != '/' {
 					t.Fatalf("skipped path %q is not rooted", path)
+				}
+				// The root has no record, so a truncated root arrives with the
+				// zero DirEntry; every other skip names the entry it skipped.
+				if path == "/" && reason == SkipTruncatedListing {
+					if !reflect.DeepEqual(e, DirEntry{}) {
+						t.Fatalf("the truncated root was reported with entry %+v, want the zero DirEntry", e)
+					}
+					return nil
 				}
 				if path != e.Path {
 					t.Fatalf("skipped path %q != entry.Path %q", path, e.Path)
@@ -389,6 +406,158 @@ func FuzzWalk(f *testing.F) {
 			// Any other error is a legitimate outcome on a corrupt image; the
 			// property under test is that the walk terminates without panicking.
 			return
+		}
+	})
+}
+
+// liveKey identifies a live entry in a walk: the slot it occupies and the path
+// it was reported under.
+type liveKey struct {
+	parent uint32
+	offset int64
+	path   string
+}
+
+// liveListing walks with opts and returns every live, non-virtual entry
+// reported.
+func liveListing(v *Volume, opts WalkOptions) (map[liveKey]struct{}, error) {
+	got := make(map[liveKey]struct{})
+	err := v.WalkWithOptions(context.Background(), opts, func(p string, parent uint32, e DirEntry) error {
+		if !e.Deleted && !e.Virtual {
+			got[liveKey{parent: parent, offset: e.EntryOffset, path: p}] = struct{}{}
+		}
+		return nil
+	})
+	return got, err
+}
+
+// missingFrom lists the keys of want absent from got, for a failure message.
+func missingFrom(want, got map[liveKey]struct{}) []string {
+	var missing []string
+	for k := range want {
+		if _, ok := got[k]; !ok {
+			missing = append(missing, k.path)
+		}
+	}
+	return missing
+}
+
+// wholeWalkFixture is an undamaged image, the live listing a walk of it
+// reports, and the clusters of its directory and file chains, whose FAT
+// entries FuzzWalkIsWholeOrReported may free.
+type wholeWalkFixture struct {
+	im        *testImage
+	reference map[liveKey]struct{}
+	chains    []uint32
+}
+
+// The mutations FuzzWalkIsWholeOrReported applies, selected by bits of its
+// mutate argument.
+const (
+	mutateTruncate = 1 << iota
+	mutateZeroFAT
+)
+
+// newWholeWalkFixture lays out multi-cluster directories, nested and not, and
+// files with chains of their own:
+//
+//	/ROOTA.BIN         clusters 30, 31
+//	/SUB               clusters 10, 11, 12: 40 records, end marker in 12
+//	/NEST              cluster 20
+//	/NEST/INNER        clusters 22, 23: 25 records, end marker in 23
+//	/ROOTB.TXT         cluster 40
+func newWholeWalkFixture(f *testing.F, fatType string) wholeWalkFixture {
+	f.Helper()
+	t := &testing.T{}
+	im := newTestImage(t, fatType)
+	im.addFile(testFile{base: "ROOTA", ext: "BIN", clusters: []uint32{30, 31}, size: 600,
+		content: patternBytes(600, 0x21), terminate: true})
+	im.addSubdir("SUB", []uint32{10, 11, 12}, fileRecords("F", 40)...)
+	im.writeSubdir([]uint32{22, 23}, 20, fileRecords("G", 25)...)
+	nest := append([][]byte{makeTimestampedEntry("INNER", "", AttrDirectory, 22, 0)}, fileRecords("N", 3)...)
+	im.addSubdir("NEST", []uint32{20}, nest...)
+	im.addFile(testFile{base: "ROOTB", ext: "TXT", clusters: []uint32{40}, size: 10, terminate: true})
+	if t.Failed() {
+		f.Fatal("failed to build the whole-walk fixture")
+	}
+
+	v, err := Open(&mockReaderAt{data: im.data})
+	if err != nil {
+		f.Fatalf("opening the whole-walk fixture: %v", err)
+	}
+	defer v.Close()
+	reference, err := liveListing(v, WalkOptions{StopOnReadError: true})
+	if err != nil {
+		f.Fatalf("walking the whole-walk fixture: %v", err)
+	}
+	return wholeWalkFixture{
+		im:        im,
+		reference: reference,
+		chains:    []uint32{10, 11, 12, 20, 22, 23, 30, 31, 40},
+	}
+}
+
+// FuzzWalkIsWholeOrReported holds the walk to its contract on a damaged
+// volume, which is more than the panic-freedom the other targets check: with
+// StopOnReadError a walk that returns nil reported every live entry, and with
+// OnSkip a walk that reported nothing (a revisit aside) did too.
+//
+// The damage is confined to the two kinds a walk can detect: a chain cut by a
+// freed FAT entry, and an image that ends early. Other damage - a record
+// marked deleted, an end-of-chain marker written early - leaves a valid,
+// smaller volume that no reader could tell from an undamaged one.
+func FuzzWalkIsWholeOrReported(f *testing.F) {
+	fat12 := newWholeWalkFixture(f, FATType12)
+	fat16 := newWholeWalkFixture(f, FATType16)
+
+	f.Add(true, uint32(0), uint8(0), uint8(0))
+	f.Add(false, uint32(0), uint8(0), uint8(0))
+	// SUB's chain cut after cluster 11, and INNER's after cluster 22.
+	f.Add(true, uint32(0), uint8(1), uint8(mutateZeroFAT))
+	f.Add(false, uint32(0), uint8(4), uint8(mutateZeroFAT))
+	// The image ends inside SUB's second cluster, and inside the FAT12 root.
+	f.Add(true, uint32(fat16.im.clusterOffset(11)+100), uint8(0), uint8(mutateTruncate))
+	f.Add(false, uint32(fat12.im.rootDirOffset()+2*DirEntrySize), uint8(0), uint8(mutateTruncate))
+
+	f.Fuzz(func(t *testing.T, useFAT16 bool, truncateAt uint32, zeroFAT uint8, mutate uint8) {
+		fx := fat12
+		if useFAT16 {
+			fx = fat16
+		}
+		data := append([]byte(nil), fx.im.data...)
+		if mutate&mutateZeroFAT != 0 {
+			damaged := *fx.im
+			damaged.data = data
+			damaged.setFATEntry(fx.chains[int(zeroFAT)%len(fx.chains)], 0)
+		}
+		if mutate&mutateTruncate != 0 {
+			data = data[:truncateAt%uint32(len(data))]
+		}
+
+		v, err := Open(&mockReaderAt{data: data})
+		if err != nil {
+			return
+		}
+		defer v.Close()
+
+		got, err := liveListing(v, WalkOptions{StopOnReadError: true})
+		if err == nil && !maps.Equal(got, fx.reference) {
+			t.Fatalf("StopOnReadError returned nil having reported %d of %d live entries; missing %v",
+				len(got), len(fx.reference), missingFrom(fx.reference, got))
+		}
+
+		reported := false
+		got, err = liveListing(v, WalkOptions{
+			OnSkip: func(_ string, _ DirEntry, reason SkipReason, _ error) error {
+				if reason != SkipRevisit {
+					reported = true
+				}
+				return nil
+			},
+		})
+		if err == nil && !reported && !maps.Equal(got, fx.reference) {
+			t.Fatalf("a walk that reported no skip returned %d of %d live entries; missing %v",
+				len(got), len(fx.reference), missingFrom(fx.reference, got))
 		}
 	})
 }

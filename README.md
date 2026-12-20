@@ -25,8 +25,9 @@ Implemented now:
   reported offset can be compared against externally supplied byte ranges with
   no adjustment by the caller
 - Recursive traversal via `Volume.Walk`, with deleted records and orphan runs
-  opt-in, and `WalkOptions.OnSkip` reporting every directory it could not
-  descend into
+  opt-in, `WalkOptions.OnSkip` reporting every directory it could not read in
+  full, and `StopOnReadError` failing a walk rather than losing part of the
+  live tree
 - Fragment-aware streaming reads (`Reader`, `ReaderAt`, `SectionReader`) that do
   not buffer the whole file
 - Absolute directory-entry offsets (`EntryAbsoluteOffset`), correct even for
@@ -157,9 +158,12 @@ err := v.WalkWithOptions(ctx, libfat.WalkOptions{
 
 A directory the walk reports but cannot descend into - unreadable, at
 `MaxDepth`, already walked, outside the data area, or a deleted one whose data
-no longer survives - otherwise looks exactly like an empty one. Set `OnSkip` to
-hear about each, and `OnOrphanScan` to see whether the orphan sweep was cut
-short:
+no longer survives - otherwise looks exactly like an empty one. One whose data
+stops before the directory does - its cluster chain runs into a free FAT entry,
+or the image ends inside it - otherwise looks like a smaller one: the walk
+reports the entries read before the cut, since they are real, but nothing after
+it was seen. Set `OnSkip` to hear about each, the root included, and
+`OnOrphanScan` to see whether the orphan sweep was cut short:
 
 ```go
 err := v.WalkWithOptions(ctx, libfat.WalkOptions{
@@ -169,6 +173,13 @@ err := v.WalkWithOptions(ctx, libfat.WalkOptions{
     },
 }, fn)
 ```
+
+To refuse a volume whose walk was not whole, set `StopOnReadError`: a walk that
+returns nil then reported every live entry the parser accepts. An unreadable
+directory, a truncated listing (a `*libfat.TruncatedListingError`), a live
+directory naming no data-area cluster, and one at the walk's own depth cap each
+fail it. Open the volume with `OpenOptions.Strict` as well to have a live record
+that does not parse fail it too, rather than be skipped.
 
 ### File identity
 
@@ -327,11 +338,16 @@ Walking the tree:
 - `(*Volume).WalkWithOptions(ctx, opts WalkOptions, fn) error` — deleted records
   and unreachable directory data are opt-in, so one pass serves both change
   detection and recovery
-- `WalkOptions.OnSkip` — called for each directory reported but not descended
-  into, with a `SkipReason` (`SkipReadError`, `SkipDepthLimit`, `SkipRevisit`,
-  `SkipInvalidCluster`, `SkipDeletedUnrecoverable`) and, for a failed read, the
-  error; under `Strict` a failed check arrives as `SkipReadError` carrying the
-  `*StrictError`
+- `WalkOptions.OnSkip` — called for each directory reported but not read in
+  full, with a `SkipReason` (`SkipReadError`, `SkipDepthLimit`, `SkipRevisit`,
+  `SkipInvalidCluster`, `SkipDeletedUnrecoverable`, `SkipTruncatedListing`) and,
+  for a failed read or a truncated listing, the error; under `Strict` a failed
+  check arrives as `SkipReadError` carrying the `*StrictError`. Only
+  `SkipTruncatedListing` comes with entries, those read before the cut; a
+  truncated root is reported as `"/"` with the zero `DirEntry`
+- `WalkOptions.StopOnReadError` — fail the walk rather than report less than
+  the live tree; `ErrTruncatedListing` and `*TruncatedListingError` identify a
+  listing cut short
 - `WalkOptions.OnOrphanScan` — receives the `*OrphanScanResult` behind
   `IncludeOrphans`, so `Truncated` and `ReachableWalkFailed` are not lost
 - `(*Volume).FileID(entry DirEntry) (FileID, bool)` — the composite

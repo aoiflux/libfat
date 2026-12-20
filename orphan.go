@@ -2,6 +2,7 @@ package libfat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -81,7 +82,9 @@ type OrphanScanResult struct {
 	// before the data area was exhausted.
 	Truncated bool `json:"truncated"`
 	// ReachableWalkFailed is true when part of the live directory tree could
-	// not be walked, so some reported orphans may in fact be reachable.
+	// not be walked, so some reported orphans may in fact be reachable. A live
+	// directory whose listing was cut short counts: whatever the rest of it
+	// named was not walked.
 	ReachableWalkFailed bool `json:"reachable_walk_failed"`
 }
 
@@ -497,8 +500,13 @@ func (v *Volume) walkReachable(prog *scanProgress, dir *File, depth, maxDepth in
 		return nil
 	}
 
-	entries, err := dir.ReadDir()
-	if err != nil {
+	entries, err := dir.readDir(ReadDirOptions{})
+	var truncated *TruncatedListingError
+	if errors.As(err, &truncated) {
+		// The entries read before the cut still name reachable directories, but
+		// whatever the rest of the listing named was not walked.
+		*ok = false
+	} else if err != nil {
 		*ok = false
 		return nil
 	}

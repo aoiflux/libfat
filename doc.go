@@ -197,8 +197,12 @@
 // ordinary case of a live directory that took over its cluster and came
 // first - one whose first cluster is not a
 // data-area cluster at all, and a deleted one whose surviving data the
-// stale-copy guard refused. Set OnSkip to hear about each, with its SkipReason
-// and, for a failed read, the error:
+// stale-copy guard refused. A sixth is descended into but read only in part:
+// one whose data stops before the directory does, because its chain runs into
+// a free FAT entry or the image ends inside it. Its entries up to the cut are
+// reported, since they are real records, but nothing after it was seen. Set
+// OnSkip to hear about each, with its SkipReason and, for a failed read or a
+// truncated listing, the error:
 //
 //	err := v.WalkWithOptions(ctx, libfat.WalkOptions{
 //		OnSkip: func(path string, e libfat.DirEntry, reason libfat.SkipReason, err error) error {
@@ -209,9 +213,18 @@
 //
 // Without it the skipping is not otherwise observable: this package has no
 // warning sink, so a walk that stepped over an unreadable directory returns the
-// same nil a clean one does, and a skipped directory looks exactly like an
-// empty one. To find out why a directory reported no children, call OpenEntry
-// on it and then ReadDir, which returns the underlying error. With
+// same nil a clean one does, a skipped directory looks exactly like an empty
+// one, and a truncated one like a smaller one. To find out why a directory
+// reported no children, call OpenEntry on it and then ReadDir, which returns
+// the underlying error; ReadDir returns a truncated listing as if it were
+// whole, so only the walk can say that one was cut.
+//
+// With StopOnReadError set, a walk that returns nil reported every live entry
+// the parser accepts, within the caller's MaxDepth. A directory that cannot be
+// read, a truncated listing, a live directory naming no data-area cluster and
+// one at the walk's own depth cap each fail it instead. A live record that does
+// not parse is still skipped quietly unless the volume was opened with
+// OpenOptions.Strict, which turns it into a read error. With
 // IncludeOrphans, OnOrphanScan reports what the orphan scan itself could not
 // cover: OrphanScanResult.Truncated for a bound that stopped the sweep, and
 // ReachableWalkFailed for a live subtree the reachability pre-pass could not
@@ -395,10 +408,11 @@
 //
 // The default reading is tolerant, because damaged and half-deleted volumes
 // are what forensic work is made of: a chain that runs into a free cluster
-// simply ends, a broken long name falls back to the 8.3 name, a record that
-// does not parse is skipped. A caller checking a volume that is meant to be
-// well formed - a writer verifying its own output, say - wants the opposite,
-// and asks for it with OpenOptions.Strict:
+// simply ends (a walk reports a directory's as SkipTruncatedListing), a broken
+// long name falls back to the 8.3 name, a record that does not parse is
+// skipped. A caller checking a volume that is meant to be well formed - a
+// writer verifying its own output, say - wants the opposite, and asks for it
+// with OpenOptions.Strict:
 //
 //	v, err := libfat.OpenWithOptions(r, libfat.OpenOptions{Strict: true})
 //	entries, err := dir.ReadDir()

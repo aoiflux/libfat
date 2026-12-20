@@ -9,6 +9,79 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 Nothing yet.
 
+## [0.4.0] - 2026-12-20
+
+Walks no longer lose part of a volume without saying so. The Go API is
+additive: one skip reason, one error variable and one error type are new.
+Healthy volumes walk exactly as before. On a damaged volume, a walk that sets
+neither `OnSkip` nor `StopOnReadError` reports what it did before, and so does
+`ReadDir`, apart from one record they used to fabricate (FAT-2 below). The ids
+FAT-1 to FAT-4 are those of the libvhdi v0.5.0 review that found these;
+FAT-1 here is not the 0.3.3 fix that once carried the same name.
+
+The walk contract, which these fixes close: with `StopOnReadError`, a walk
+either reports every live entry the directory parser accepts, reachable from
+the root within the caller's `MaxDepth`, or returns an error naming the
+directory it could not read in full. `OnSkip` is called once for each
+directory the walk reported but did not read in full, with a `SkipReason`, the
+path (`"/"` for the root), the entry and the error. Only
+`SkipTruncatedListing` comes with entries: those read before the cut, reported
+after `OnSkip` returns nil. A live record that does not parse as an entry is
+still skipped without a word unless the volume is opened with `Strict`.
+
+### Added
+
+- **`SkipTruncatedListing`**: a directory was read, but its data stops before
+  the directory does, so whatever follows the cut is unknown. `OnSkip` hears of
+  it before any of the directory's surviving entries is reported, and once it
+  returns nil they are reported and descended into, because they are real
+  records. A listing that reached its own end-of-directory record before the
+  cut is complete, since no live record can follow that one, and is not
+  reported. The root is reported too: it has no record, so `OnSkip` gets path
+  `"/"` and the zero `DirEntry`, the one exception to "only for an entry the
+  walk callback was handed". An `OnSkip` that refuses every reason except
+  `SkipRevisit` refuses this one with no change of its own.
+- **`ErrTruncatedListing`** and **`*TruncatedListingError`** (`Path`,
+  `DirCluster`, `BytesRead`, `Err`): the error that comes with
+  `SkipTruncatedListing`, and the one a `StopOnReadError` walk fails with.
+  `Err` says why the listing stopped, and `errors.Is` matches either.
+
+### Fixed
+
+- **FAT-1: a directory chain that ran into a free FAT entry was cut there in
+  silence.** Without `Strict`, the chain simply ended, and a directory records
+  no size to fall short of, so the walk listed the clusters it reached and
+  returned nil as if they were the whole directory. A walk now reports it as
+  `SkipTruncatedListing`, with `Err` matching `ErrCorruptStructure` and naming
+  the cluster, and `StopOnReadError` fails on it. Under `Strict` the chain was
+  already a `StrictChainFreeCluster` read error, and still is.
+- **FAT-2: a directory cut by the end of a truncated image read as a shorter
+  directory.** The volume's size comes from its boot sector, so clusters past
+  the end of a short image passed every bounds check, and the read zero-filled
+  what the image did not hold. Zeros are the record that ends a directory, so
+  the listing stopped there and looked complete. Worse, a record the image cut
+  part-way was parsed with its missing bytes as zeros and reported at cluster
+  0 with size 0, a record that never existed. Directory reads now stop at the
+  last whole record the image holds, and the walk reports the cut as
+  `SkipTruncatedListing` with `Err` a `*ParseError` matching
+  `io.ErrUnexpectedEOF`. `ReadDir` and option-free walks no longer return the
+  fabricated half record; that is the one change to what they return. The
+  FAT12 and FAT16 root region is covered too.
+- **FAT-3: `StopOnReadError` stepped over a live directory naming no data-area
+  cluster.** Nothing was read, so nothing failed, and the walk returned nil
+  without the directory's contents. It now fails with a `*PathError` naming the
+  directory and matching `ErrCorruptStructure`. A deleted directory is still
+  only reported, as `SkipInvalidCluster`.
+- **FAT-4: `StopOnReadError` stepped over the walk's own depth cap.** With
+  `MaxDepth` zero or above 4096, the walk stops at 4096 levels; that cap is a
+  backstop against crafted images, not a bound the caller chose, and the walk
+  returned nil without what lay below it. With `StopOnReadError` it now fails
+  there with a `*PathError` matching `ErrCorruptStructure`. A `MaxDepth` the
+  caller set is still a bound, reported only through `OnSkip`.
+- **The orphan scan missed truncated listings.** Its reachability pre-pass is a
+  walk too, and now sets `OrphanScanResult.ReachableWalkFailed` for a live
+  listing cut short, since whatever the rest of it named was not walked.
+
 ## [0.3.5] - 2026-10-29
 
 One fix and two documentation corrections; the Go API is unchanged. A walk

@@ -30,6 +30,12 @@ var (
 	// whatever bytes or ranges were returned alongside the error.
 	ErrTruncatedChain = errors.New("cluster chain shorter than entry size")
 
+	// ErrTruncatedListing reports a directory whose data stops before the
+	// directory does: its cluster chain reaches a free FAT entry before an
+	// end-of-chain marker, or the image ends inside its data. Every
+	// *TruncatedListingError matches it.
+	ErrTruncatedListing = errors.New("directory listing truncated")
+
 	// ErrFragmented reports that an operation requiring a single contiguous
 	// extent was attempted on a file stored in more than one run.
 	ErrFragmented = errors.New("file is fragmented")
@@ -49,7 +55,8 @@ type StrictCheck string
 const (
 	// StrictChainFreeCluster: a chain reached a cluster whose FAT entry is
 	// free (0) before an end-of-chain marker. Without Strict the chain simply
-	// ends there.
+	// ends there, and a walk reports a directory whose chain does so as
+	// SkipTruncatedListing.
 	StrictChainFreeCluster StrictCheck = "chain-free-cluster"
 	// StrictChainCorrupt: a chain loops, reaches a bad-cluster marker, or names
 	// a cluster outside the data area, or an entry's first cluster is outside
@@ -147,6 +154,44 @@ func (e *StrictError) atEntry(dirCluster uint32, entryOffset int64) *StrictError
 		e.EntryOffset = entryOffset
 	}
 	return e
+}
+
+// TruncatedListingError reports a directory listing cut short. A walk passes
+// one to WalkOptions.OnSkip with SkipTruncatedListing, and returns one when
+// WalkOptions.StopOnReadError is set.
+type TruncatedListingError struct {
+	// Path is the directory's path, "/" for the root.
+	Path string
+	// DirCluster is the directory's first cluster, or FixedRootCluster for the
+	// FAT12 and FAT16 root region: the ParentFirstCluster of every entry read
+	// from it.
+	DirCluster uint32
+	// BytesRead is how much of the directory's data was read, a whole number of
+	// DirEntrySize records. Every entry delivered comes from these bytes;
+	// nothing after them was seen.
+	BytesRead int64
+	// Err is the cause: an error wrapping ErrCorruptStructure that names the
+	// cluster whose FAT entry is free, or a *ParseError wrapping
+	// io.ErrUnexpectedEOF at the image offset where the image ends.
+	Err error
+}
+
+func (e *TruncatedListingError) Error() string {
+	msg := fmt.Sprintf("%s: %s (directory cluster %d) after %d bytes",
+		ErrTruncatedListing, e.Path, e.DirCluster, e.BytesRead)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+// Unwrap returns ErrTruncatedListing and, when set, Err, so that errors.Is
+// matches either.
+func (e *TruncatedListingError) Unwrap() []error {
+	if e.Err == nil {
+		return []error{ErrTruncatedListing}
+	}
+	return []error{ErrTruncatedListing, e.Err}
 }
 
 type VolumeError struct {

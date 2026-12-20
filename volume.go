@@ -609,29 +609,24 @@ func (v *Volume) ReadAt(p []byte, offset int64) (int, error) {
 	return v.reader.ReadAt(p, offset)
 }
 
-func (v *Volume) readSectors(firstSector, sectorCount uint32) ([]byte, error) {
-	if sectorCount == 0 {
-		return []byte{}, nil
-	}
-	size := int(sectorCount * v.bytesPerSector)
+// readDirectoryRegion reads size bytes of directory data at the image-absolute
+// offset. When the image ends inside the region, data holds the whole records
+// read before the end and cut is a *ParseError wrapping io.ErrUnexpectedEOF.
+//
+// The bytes past the end are not zero-filled: a zero record is the one that
+// ends a directory, so a directory cut by a truncated image would read as a
+// shorter directory and look complete, and a record cut part-way would be
+// parsed with a cluster and size the image never held.
+func (v *Volume) readDirectoryRegion(structure string, offset int64, size int) (data []byte, cut error, err error) {
 	buf := make([]byte, size)
-	offset := v.abs(int64(firstSector) * int64(v.bytesPerSector))
-	if _, err := v.ReadAt(buf, offset); err != nil && err != io.EOF {
-		return nil, wrapParseError("sector data", offset, err)
+	n, err := v.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, nil, wrapParseError(structure, offset, err)
 	}
-	return buf, nil
-}
-
-func (v *Volume) readCluster(cluster uint32) ([]byte, error) {
-	offset, err := v.clusterToOffset(cluster)
-	if err != nil {
-		return nil, err
+	if n < size {
+		return buf[:n-n%DirEntrySize], wrapParseError(structure, offset+int64(n), io.ErrUnexpectedEOF), nil
 	}
-	buf := make([]byte, v.bytesPerCluster)
-	if _, err := v.ReadAt(buf, offset); err != nil && err != io.EOF {
-		return nil, wrapParseError("cluster data", offset, err)
-	}
-	return buf, nil
+	return buf, nil, nil
 }
 
 func (v *Volume) readFATEntry(cluster uint32) (uint32, error) {
@@ -845,12 +840,22 @@ func (v *Volume) clusterChain(startCluster uint32) ([]uint32, error) {
 // clusterChainMode is clusterChain, failing with a StrictError where Strict
 // requires when strict is set.
 func (v *Volume) clusterChainMode(startCluster uint32, strict bool) ([]uint32, error) {
+	chain, _, err := v.followChain(startCluster, strict)
+	return chain, err
+}
+
+// followChain is clusterChainMode, also reporting whether a tolerant walk
+// stopped at a free FAT entry rather than an end-of-chain marker. A file's
+// reader does not need to be told, because the chain then falls short of the
+// entry's size; a directory records no size, so its reader would take the cut
+// chain for the whole directory.
+func (v *Volume) followChain(startCluster uint32, strict bool) (chain []uint32, endsFree bool, err error) {
 	if startCluster < DefaultRootCluster || startCluster > v.maxClusterNumber() {
-		return nil, fmt.Errorf("%w: invalid cluster %d", ErrCorruptStructure, startCluster)
+		return nil, false, fmt.Errorf("%w: invalid cluster %d", ErrCorruptStructure, startCluster)
 	}
 
 	seen := make(map[uint32]struct{})
-	chain := make([]uint32, 0, 4)
+	chain = make([]uint32, 0, 4)
 	current := startCluster
 
 	// Under Strict each failure is a StrictError naming the cluster; the record
@@ -864,65 +869,85 @@ func (v *Volume) clusterChainMode(startCluster uint32, strict bool) ([]uint32, e
 
 	for {
 		if _, ok := seen[current]; ok {
-			return nil, corrupt(current, fmt.Errorf("%w: cluster loop at %d", ErrCorruptStructure, current))
+			return nil, false, corrupt(current, fmt.Errorf("%w: cluster loop at %d", ErrCorruptStructure, current))
 		}
 		seen[current] = struct{}{}
 		chain = append(chain, current)
 
 		next, err := v.readFATEntryMode(current, strict)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if next == 0 {
 			if strict {
-				return nil, &StrictError{
+				return nil, false, &StrictError{
 					Check:       StrictChainFreeCluster,
 					EntryOffset: -1,
 					Cluster:     current,
 					Detail:      fmt.Sprintf("chain runs into a free cluster after %d clusters", len(chain)),
 				}
 			}
-			return chain, nil
+			return chain, true, nil
 		}
 		if v.isBadCluster(next) {
-			return nil, corrupt(current, fmt.Errorf("%w: bad cluster %d", ErrCorruptStructure, next))
+			return nil, false, corrupt(current, fmt.Errorf("%w: bad cluster %d", ErrCorruptStructure, next))
 		}
 		if v.isEndOfChain(next) {
-			return chain, nil
+			return chain, false, nil
 		}
 		if next < DefaultRootCluster || next >= v.clusterCount+DefaultRootCluster {
-			return nil, corrupt(current, fmt.Errorf("%w: next cluster %d out of range", ErrCorruptStructure, next))
+			return nil, false, corrupt(current, fmt.Errorf("%w: next cluster %d out of range", ErrCorruptStructure, next))
 		}
 		current = next
 	}
 }
 
-func (v *Volume) readClusterChain(startCluster uint32, sizeHint int64, strict bool) ([]byte, error) {
-	chain, err := v.clusterChainMode(startCluster, strict)
+// readDirectoryChain reads a directory's data by following its chain from
+// startCluster. cut is non-nil when the data stops before the directory does -
+// the image ends inside one of its clusters, or the chain reaches a free FAT
+// entry instead of an end-of-chain marker - and data then holds what was read
+// up to the cut. Nothing past a cluster the image ends in is read: the
+// directory's records are ordered, and one beyond a gap cannot be placed.
+func (v *Volume) readDirectoryChain(startCluster uint32, strict bool) (data []byte, cut error, err error) {
+	chain, endsFree, err := v.followChain(startCluster, strict)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	buf := make([]byte, 0, len(chain)*int(v.bytesPerCluster))
+	data = make([]byte, 0, len(chain)*int(v.bytesPerCluster))
 	for _, cluster := range chain {
-		data, err := v.readCluster(cluster)
+		offset, err := v.clusterToOffset(cluster)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		buf = append(buf, data...)
+		buf, short, err := v.readDirectoryRegion("cluster data", offset, int(v.bytesPerCluster))
+		if err != nil {
+			return nil, nil, err
+		}
+		data = append(data, buf...)
+		if short != nil {
+			return data, short, nil
+		}
 	}
-
-	if sizeHint >= 0 && int64(len(buf)) > sizeHint {
-		buf = buf[:sizeHint]
+	if endsFree {
+		cut = fmt.Errorf("%w: directory chain runs into a free cluster after cluster %d",
+			ErrCorruptStructure, chain[len(chain)-1])
 	}
-	return buf, nil
+	return data, cut, nil
 }
 
-func (v *Volume) readRootDirectoryData(strict bool) ([]byte, error) {
+// readRootDirectoryData reads the root's data, as readDirectoryChain does for
+// any other directory: on FAT32 the root is a chain, on FAT12 and FAT16 a
+// fixed region of sectors.
+func (v *Volume) readRootDirectoryData(strict bool) (data []byte, cut error, err error) {
 	if v.fatType == FATType32 {
-		return v.readClusterChain(v.rootCluster, -1, strict)
+		return v.readDirectoryChain(v.rootCluster, strict)
 	}
-	return v.readSectors(v.rootDirFirstSector, v.rootDirSectors)
+	if v.rootDirSectors == 0 {
+		return []byte{}, nil, nil
+	}
+	offset := v.abs(int64(v.rootDirFirstSector) * int64(v.bytesPerSector))
+	return v.readDirectoryRegion("root directory", offset, int(v.rootDirSectors*v.bytesPerSector))
 }
 
 func (v *Volume) IsClusterAllocated(cluster uint32) (bool, error) {
