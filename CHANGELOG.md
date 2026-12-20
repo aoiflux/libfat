@@ -28,6 +28,8 @@ path (`"/"` for the root), the entry and the error. Only
 `SkipTruncatedListing` comes with entries: those read before the cut, reported
 after `OnSkip` returns nil. A live record that does not parse as an entry is
 still skipped without a word unless the volume is opened with `Strict`.
+Reports (`Report*`) set neither `OnSkip` nor `StopOnReadError`, so no skip
+shows in one.
 
 ### Added
 

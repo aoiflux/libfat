@@ -210,6 +210,10 @@ Every row carries a `layout` object holding the provenance flags — `chain_walk
 extent is never indistinguishable from a verified one. `ReportDeep` searches more
 places but never relaxes the evidence: it does not set `AssumeContiguous`.
 
+A report walks without `OnSkip` or `StopOnReadError`, so a directory it could
+not read in full leaves no mark in the document. To know the live tree was read
+whole, first walk the volume with `StopOnReadError` set.
+
 Each document names its own shape. `schema_version` increments only when a key
 is removed, renamed, or changes meaning — never on an addition — so a
 consumer that ignores unknown keys can pin to it rather than to a library

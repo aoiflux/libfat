@@ -313,6 +313,12 @@ func (v *Volume) ReportWithOptions(name string, opts ReportOptions) (*FATReport,
 // are returned alongside ctx.Err(), following this package's rule that a
 // partial result is reported rather than discarded. A caller who wants
 // all-or-nothing discards the report on any non-nil error.
+//
+// A report is not a completeness check. It walks without WalkOptions.OnSkip or
+// StopOnReadError, so a directory the walk could not read in full - one that
+// fails to read, or whose listing is cut short - adds what it could and leaves
+// no mark in the document. To know the live tree was read whole, first walk the
+// volume with StopOnReadError set.
 func (v *Volume) ReportWithOptionsContext(ctx context.Context, name string, opts ReportOptions) (*FATReport, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
